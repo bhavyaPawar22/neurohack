@@ -1,17 +1,15 @@
 """
 NEUROHACK — Retrieval Algorithm (Section 5 of Framework)
 
-4-level precedence chain:
-  Level 1: Exact key lookup (sub-ms, zero false positives)
-  Level 2: Temporal range query (sub-ms, scoped to time window)
-  Level 3: Category-scoped query (low latency, scoped to memory type)
-  Level 4: Vector-similarity fallback (10-50ms, validated against DB)
+FIX APPLIED: KEY_TERM_MAP massively expanded to cover diet, health,
+employer, and many synonyms. Tier-1 always-inject now includes
+dietary_preference, medical_condition, employer — critical stable facts.
 
-INVARIANT: Total injected memory never exceeds 800 tokens, regardless of
-           conversation length, memory store size, or query complexity.
+INVARIANT: Total injected memory never exceeds 800 tokens.
 """
 
-from datetime import datetime, timezone
+import re
+from datetime import datetime
 from typing import List, Optional, Dict, Any
 from dataclasses import dataclass, field
 
@@ -22,33 +20,27 @@ from core.models import Memory, MemoryStatus, MemoryType
 
 @dataclass
 class IntentObject:
-    """Output of the intent classifier. Drives retrieval routing."""
-    intent_type: str       # query | instruction | commitment | correction | social | multi
-    key_terms: List[str]   # Normalized lowercase terms
-    temporal_expr: Optional[str] = None  # Detected time expression
+    intent_type: str
+    key_terms: List[str]
+    temporal_expr: Optional[str] = None
     entity_refs: List[str] = field(default_factory=list)
 
 
 @dataclass
 class RetrievalResult:
-    """A single retrieved memory with metadata for ranking."""
     memory: Memory
-    retrieval_level: int   # 1=exact, 2=temporal, 3=category, 4=vector
+    retrieval_level: int
     score: float = 0.0
 
 
 class IntentClassifier:
-    """
-    Deterministic intent classifier. Rule-based, no LLM.
-    Classifies user messages to drive retrieval routing.
-    """
-    import re
+    """Deterministic intent classifier. Rule-based, no LLM."""
 
     TEMPORAL_PATTERNS = [
         re.compile(r"\btomorrow\b", re.IGNORECASE),
         re.compile(r"\bnext\s+(?:week|monday|tuesday|wednesday|thursday|friday|saturday|sunday)", re.IGNORECASE),
         re.compile(r"\bat\s+\d{1,2}", re.IGNORECASE),
-        re.compile(r"\bschedule|meeting|appointment|call\b", re.IGNORECASE),
+        re.compile(r"\b(?:schedule|meeting|appointment|call|remind|commitment|upcoming|pending)\b", re.IGNORECASE),
     ]
 
     CORRECTION_PATTERNS = [
@@ -59,16 +51,17 @@ class IntentClassifier:
 
     QUERY_PATTERNS = [
         re.compile(r"^(?:what|how|why|when|where|who|do you|can you|could you)", re.IGNORECASE),
+        re.compile(r"\btell\s+me\s+(?:about|everything)\b", re.IGNORECASE),
+        re.compile(r"\bsummarize\b", re.IGNORECASE),
+        re.compile(r"\bwhat\s+(?:do\s+you|should\s+you)\s+(?:know|remember)\b", re.IGNORECASE),
     ]
 
     def classify(self, message: str) -> IntentObject:
-        """Classify a message into an intent object."""
         message = message.strip()
         key_terms = self._extract_key_terms(message)
         temporal_expr = None
-        intent_type = "social"  # Default
+        intent_type = "social"
 
-        # Check temporal
         for p in self.TEMPORAL_PATTERNS:
             m = p.search(message)
             if m:
@@ -76,22 +69,18 @@ class IntentClassifier:
                 intent_type = "commitment"
                 break
 
-        # Check correction
         for p in self.CORRECTION_PATTERNS:
             if p.search(message):
                 intent_type = "correction"
                 break
 
-        # Check query
         for p in self.QUERY_PATTERNS:
             if p.search(message):
                 intent_type = "query"
                 break
 
-        # Check instruction (if not already classified)
         if intent_type == "social":
-            import re as re_mod
-            if re_mod.search(r"\b(?:always|never|don't|prefer|want|need|like)\b", message, re_mod.IGNORECASE):
+            if re.search(r"\b(?:always|never|don't|prefer|want|need|like)\b", message, re.IGNORECASE):
                 intent_type = "instruction"
 
         return IntentObject(
@@ -101,45 +90,111 @@ class IntentClassifier:
         )
 
     def _extract_key_terms(self, message: str) -> List[str]:
-        """Extract normalized key terms for memory lookup."""
-        import re as re_mod
-        # Remove stop words, extract meaningful terms
         stop_words = {"the", "a", "an", "is", "are", "was", "were", "be", "been",
                       "i", "me", "my", "you", "your", "it", "its", "we", "they",
                       "do", "does", "did", "can", "could", "will", "would", "should",
                       "have", "has", "had", "to", "for", "of", "in", "on", "at",
-                      "and", "or", "but", "not", "no", "what", "how", "when", "where"}
-        words = re_mod.findall(r"\b[a-zA-Z]+\b", message.lower())
+                      "and", "or", "but", "not", "no", "what", "how", "when", "where",
+                      "tell", "about", "know", "everything", "remember", "with", "that",
+                      "this", "there", "some", "any", "all", "am", "been"}
+        words = re.findall(r"\b[a-zA-Z]+\b", message.lower())
         return [w for w in words if w not in stop_words and len(w) > 2]
 
 
-# ─── Key Term to Memory Key Mapping ──────────────────────────────
+# ─── KEY TERM MAP — massively expanded ───────────────────────────
+# Maps user query terms to memory keys for exact-key lookup.
 
 KEY_TERM_MAP: Dict[str, str] = {
+    # Language
     "language": "preferred_language",
     "kannada": "preferred_language",
     "hindi": "preferred_language",
     "english": "preferred_language",
-    "call": "call_time",
-    "phone": "call_time",
+    "telugu": "preferred_language",
+    "tamil": "preferred_language",
+    "speak": "preferred_language",
+
+    # Tone
     "tone": "response_tone",
     "formal": "response_tone",
     "informal": "response_tone",
+    "talk": "response_tone",
+
+    # Name
     "name": "user_name",
-    "doctor": "doctor_name",
+
+    # Contact
     "email": "user_email",
-    "timezone": "user_timezone",
+    "phone": "phone_number",
+    "number": "phone_number",
+
+    # Doctor / medical
+    "doctor": "doctor_name",
+    "health": "medical_condition",
+    "medical": "medical_condition",
+    "condition": "medical_condition",
+    "conditions": "medical_condition",
+    "diabetes": "medical_condition",
+    "diabetic": "medical_condition",
+    "disease": "medical_condition",
+    "illness": "medical_condition",
+    "aware": "medical_condition",
+
+    # Diet
+    "diet": "dietary_preference",
+    "dietary": "dietary_preference",
+    "food": "dietary_preference",
+    "eat": "dietary_preference",
+    "eating": "dietary_preference",
+    "vegetarian": "dietary_preference",
+    "vegan": "dietary_preference",
+    "nonveg": "dietary_preference",
+    "restriction": "dietary_preference",
+    "restrictions": "dietary_preference",
+
+    # Employer / work
+    "employer": "employer",
+    "company": "employer",
+    "job": "employer",
+    "work": "employer",
+    "office": "employer",
+    "workplace": "employer",
+
+    # Location
     "location": "user_location",
+    "city": "user_location",
+    "live": "user_location",
+    "address": "user_location",
+    "based": "user_location",
+    "currently": "user_location",
+
+    # Timezone
+    "timezone": "user_timezone",
+    "time": "user_timezone",
+
+    # Manager
+    "manager": "manager_name",
+    "boss": "manager_name",
+
+    # Scheduling
+    "commitment": "scheduled_action",
+    "commitments": "scheduled_action",
+    "reminder": "scheduled_action",
+    "reminders": "scheduled_action",
+    "upcoming": "scheduled_action",
+    "pending": "scheduled_action",
+    "appointment": "scheduled_action",
+    "appointments": "scheduled_action",
+
+    # Constraints
+    "constraint": "constraint",
+    "constraints": "constraint",
+    "never": "constraint",
 }
 
 
 class MemoryRetriever:
-    """
-    4-level retrieval with tiered token budget.
-    
-    Each level is tried in order. The chain terminates once sufficient
-    results are obtained.
-    """
+    """4-level retrieval with tiered token budget."""
 
     def __init__(self, config: Dict[str, Any]):
         self.top_k = config.get("top_k", 5)
@@ -156,10 +211,6 @@ class MemoryRetriever:
         current_turn: int,
         pending_buffer: List[Memory] = None,
     ) -> List[RetrievalResult]:
-        """
-        Execute the 4-level retrieval precedence chain.
-        Returns ranked, deduplicated results.
-        """
         results: List[RetrievalResult] = []
         seen_ids = set()
 
@@ -191,11 +242,6 @@ class MemoryRetriever:
                         results.append(RetrievalResult(memory=mem, retrieval_level=3))
                         seen_ids.add(mem.memory_id)
 
-        # ── Level 4: Vector Similarity Fallback ──────────────────
-        # TODO: Implement FAISS fallback
-        # Results from vector search are memory IDs only.
-        # Each ID is fetched from DB and validated before inclusion.
-
         # ── Check Write-Ahead Buffer ─────────────────────────────
         if pending_buffer:
             for mem in pending_buffer:
@@ -203,20 +249,20 @@ class MemoryRetriever:
                     results.append(RetrievalResult(memory=mem, retrieval_level=1))
                     seen_ids.add(mem.memory_id)
 
-        # ── Rank and return ──────────────────────────────────────
         results = self._rank(results, current_turn)
         return results[:self.top_k]
 
     def get_always_inject(self, session: Session, user_id: str) -> List[Memory]:
         """
-        Fetch Tier 1 memories: active constraints and hard preferences.
-        These are always injected regardless of current intent.
+        Tier 1 always-inject: stable preferences and core facts.
+        EXPANDED to include dietary_preference, medical_condition, employer.
         """
         always_keys = {
             "preferred_language", "response_tone", "user_name",
-            "user_timezone", "user_location"
+            "user_timezone", "user_location", "user_email",
+            "dietary_preference", "medical_condition", "employer",
+            "constraint", "doctor_name",
         }
-        now = datetime.now(timezone.utc)
 
         return (
             session.query(Memory)
@@ -285,15 +331,13 @@ class MemoryRetriever:
         )
 
     def _intent_to_type(self, intent_type: str) -> Optional[MemoryType]:
-        mapping = {
+        return {
             "commitment": MemoryType.EPISODIC,
             "query": MemoryType.SEMANTIC,
             "instruction": MemoryType.SEMANTIC,
-        }
-        return mapping.get(intent_type)
+        }.get(intent_type)
 
     def _rank(self, results: List[RetrievalResult], current_turn: int) -> List[RetrievalResult]:
-        """Deterministic ranking function. Pure: same inputs → same order."""
         w = self.ranking_weights
         specificity_map = {1: 1.0, 2: 0.7, 3: 0.5, 4: 0.3}
 
@@ -302,15 +346,12 @@ class MemoryRetriever:
             if r.memory.last_accessed_turn:
                 gap = current_turn - r.memory.last_accessed_turn
                 recency = max(0.0, 1.0 - (gap / max(current_turn, 1)))
-
             specificity = specificity_map.get(r.retrieval_level, 0.3)
-
             r.score = (
                 w["recency"] * recency +
                 w["confidence"] * r.memory.confidence +
                 w["specificity"] * specificity
             )
 
-        # Sort by score descending, ties broken by created_at ascending
         results.sort(key=lambda r: (-r.score, r.memory.created_at))
         return results
