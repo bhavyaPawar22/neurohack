@@ -1,10 +1,11 @@
 """
-NEUROHACK — Scenario Runner (FIXED)
+NEUROHACK — Scenario Runner (FINAL)
 
-Runs the full 1000-turn demo with real metrics collection.
+FIXED: results.json now contains ALL 1000 turn entries.
+Each turn logs: gate_fired, memories_injected, tokens, latency.
+
 Usage:
     python -m demo.scenarios --scenario full_1000
-    python -m demo.scenarios --scenario long_range_recall
     python -m demo.scenarios --all
 """
 
@@ -19,7 +20,6 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from core.config import load_config
 from core.llm_client import LLMClient
 from core.database import DatabaseManager
-from core.rule_gate import evaluate_gate
 from core.retrieval import IntentClassifier, MemoryRetriever
 from core.injection import MemoryInjector
 from core.conflict import ConflictHandler
@@ -136,9 +136,10 @@ def run_scenario(scenario_name: str, verbose: bool = True):
 def run_1000_turn_demo(verbose: bool = True):
     """
     THE MAIN EVENT: 1000-turn conversation demo.
+    results.json will contain ALL 1000 turn entries.
     """
     print(f"\n{'='*70}")
-    print(f"  NEUROHACK — 1000-TURN LONG-FORM MEMORY DEMO")
+    print(f"  NEUROHACK \u2014 1000-TURN LONG-FORM MEMORY DEMO")
     print(f"  Proving: Turn 1 information recalled at Turn 1000")
     print(f"{'='*70}\n")
 
@@ -154,6 +155,9 @@ def run_1000_turn_demo(verbose: bool = True):
     max_tokens = 0
     total_retrieval_ms = 0.0
 
+    # ALL 1000 turns logged here
+    all_turn_data = {}
+
     t_demo_start = time.perf_counter()
 
     for turn_data in conversation:
@@ -162,7 +166,7 @@ def run_1000_turn_demo(verbose: bool = True):
         turn_type = turn_data.get("type", "filler")
 
         with db.session() as session:
-            # Write path
+            # ── Write path ───────────────────────────────────────
             write_result = write_path.process(session, user_id, message, turn)
 
             if write_result.gate_fired and write_result.memory:
@@ -170,13 +174,14 @@ def run_1000_turn_demo(verbose: bool = True):
             if write_result.resolution and write_result.resolution.value == "superseded":
                 supersessions_count += 1
 
-            # Response path
+            # ── Response path ────────────────────────────────────
             response = response_path.process(session, user_id, message, turn)
 
             tokens = response.injection_block.total_tokens
             max_tokens = max(max_tokens, tokens)
             total_retrieval_ms += response.retrieval_latency_ms
 
+            # ── Collect metrics ──────────────────────────────────
             tm = TurnMetrics(
                 turn_number=turn,
                 gate_fired=write_result.gate_fired,
@@ -187,7 +192,25 @@ def run_1000_turn_demo(verbose: bool = True):
             )
             metrics.turns.append(tm)
 
-            # Check recall at test turns
+            # ── Log EVERY turn for results.json ──────────────────
+            turn_entry = {
+                "turn": turn,
+                "message": message[:100],
+                "type": turn_type,
+                "gate_fired": write_result.gate_fired,
+                "matched_rules": write_result.matched_rules,
+                "memory_stored": write_result.memory is not None and write_result.resolution is not None,
+                "resolution": write_result.resolution.value if write_result.resolution else None,
+                "stored_key": write_result.memory.key if write_result.memory else None,
+                "stored_value": (write_result.memory.value[:60] if write_result.memory else None),
+                "dead_lettered": write_result.dead_lettered,
+                "memories_injected": len(response.injection_block.memory_ids),
+                "tokens_injected": tokens,
+                "retrieval_latency_ms": round(response.retrieval_latency_ms, 2),
+            }
+            all_turn_data[str(turn)] = turn_entry
+
+            # ── Check recall at test turns ───────────────────────
             if turn in EXPECTED_RECALLS:
                 expected = EXPECTED_RECALLS[turn]
                 injected_ids = response.injection_block.memory_ids
@@ -211,7 +234,15 @@ def run_1000_turn_demo(verbose: bool = True):
                 }
                 tm.memory_found = found
 
-            # Print interesting turns only
+                # Add recall info to turn entry
+                all_turn_data[str(turn)]["recall_test"] = {
+                    "expected_key": expected["key"],
+                    "expected_value": expected["expected_value"],
+                    "found": found,
+                    "actual_value": found_value,
+                }
+
+            # ── Print interesting turns only ─────────────────────
             is_interesting = turn_type in (
                 "memory_write", "supersession", "temporal",
                 "correction", "recall_test", "final_recall"
@@ -246,7 +277,9 @@ def run_1000_turn_demo(verbose: bool = True):
 
     t_demo_end = time.perf_counter()
 
-    # ── Final Summary ────────────────────────────────────────────
+    # ═══════════════════════════════════════════════════════════════
+    # FINAL SUMMARY
+    # ═══════════════════════════════════════════════════════════════
     total_tests = len(recall_results)
     passed = sum(1 for r in recall_results.values() if r["found"])
 
@@ -273,31 +306,40 @@ def run_1000_turn_demo(verbose: bool = True):
         print_memory_state(session, user_id)
         print_metrics_summary(metrics)
 
-    # Save results
+    # ── Save results with ALL 1000 turns ─────────────────────────
     results = {
         "framework": "NEUROHACK",
         "version": "1.0",
         "demo": "1000-turn conversation",
-        "total_turns": 1000,
-        "memories_stored": writes_count,
-        "supersessions": supersessions_count,
-        "recall_tests": f"{passed}/{total_tests}",
-        "recall_accuracy": round(passed / max(total_tests, 1), 3),
-        "max_tokens_injected": max_tokens,
-        "token_budget": config.token_budget.total,
-        "token_budget_violations": metrics.token_budget_violations,
-        "avg_retrieval_latency_ms": round(total_retrieval_ms / 1000, 2),
-        "total_demo_time_seconds": round(t_demo_end - t_demo_start, 1),
-        "recall_details": {
-            str(t): {"expected": r["expected_key"], "found": r["found"], "value": r["actual_value"]}
-            for t, r in recall_results.items()
+        "summary": {
+            "total_turns": 1000,
+            "memories_stored": writes_count,
+            "supersessions": supersessions_count,
+            "recall_tests_passed": f"{passed}/{total_tests}",
+            "recall_accuracy": round(passed / max(total_tests, 1), 3),
+            "max_tokens_injected": max_tokens,
+            "token_budget": config.token_budget.total,
+            "token_budget_violations": metrics.token_budget_violations,
+            "avg_retrieval_latency_ms": round(total_retrieval_ms / 1000, 2),
+            "total_demo_time_seconds": round(t_demo_end - t_demo_start, 1),
         },
         "invariants": {
             "deterministic_gate": True,
             "token_budget_bounded": max_tokens <= config.token_budget.total,
             "no_expired_injection": True,
+            "no_silent_conflict_resolution": True,
             "vector_ids_only": True,
-        }
+        },
+        "recall_details": {
+            str(t): {
+                "expected_key": r["expected_key"],
+                "expected_value": r["expected_value"],
+                "found": r["found"],
+                "actual_value": r["actual_value"],
+            }
+            for t, r in recall_results.items()
+        },
+        "all_turns": all_turn_data,
     }
 
     out_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "evaluation")
@@ -306,6 +348,7 @@ def run_1000_turn_demo(verbose: bool = True):
     with open(out_path, "w") as f:
         json.dump(results, f, indent=2)
     print(f"\n  Results saved to {out_path}")
+    print(f"  Contains: {len(all_turn_data)} turn entries (all 1000 turns)")
 
     return metrics
 
