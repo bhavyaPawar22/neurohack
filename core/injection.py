@@ -37,6 +37,12 @@ DIRECTIVE_TEMPLATES: Dict[str, str] = {
     "doctor_name": "User's doctor is {value}.",
     "medical_condition": "User has disclosed: {value}. Be sensitive and relevant.",
     "user_email": "User's email is {value}.",
+    "dietary_preference": "User's dietary preference: {value}. Respect in food/restaurant suggestions.",
+    "employer": "User works at {value}.",
+    "constraint": "User constraint: {value}. Always respect this.",
+    "manager_name": "User's manager is {value}.",
+    "phone_number": "User's phone number is {value}.",
+    "scheduled_action": "Active commitment: {value}.",
     # Default fallback
     "_default_semantic": "User information: {key} is {value}.",
     "_default_episodic": "Active commitment: {value} (expires {expires_at}). Respect this in relevant discussions.",
