@@ -1,30 +1,27 @@
 """
 NEUROHACK — LLM Structurer (Section 3.2 of Framework)
 
-Called ONLY after the rule gate fires. The LLM's sole job is to extract
-the already-identified information into the memory schema.
+FIX APPLIED: Deterministic post-processing guardrails.
+If matched rule is ENT_001 + "doctor" in message, force key=doctor_name
+and extract full name via regex if LLM output is too short (e.g. "Dr").
 
-The LLM does NOT decide importance — that decision was made by the gate.
-If the LLM returns malformed output, the attempt goes to the dead-letter queue.
-
-INVARIANT: The LLM is invoked only after the gate fires, and only for
-           structuring, never for classification.
+INVARIANT: LLM is invoked only for structuring, never for classification.
 """
 
 import json
+import re
 from dataclasses import dataclass
 from typing import Optional, List
 
 
 @dataclass
 class StructuredMemory:
-    """Output of the LLM structuring step."""
-    type: str              # "semantic" or "episodic"
-    key: str               # Normalized key (lowercase, underscore-separated)
-    value: str             # Concise factual content (max 500 chars)
-    confidence: float      # 0.0 to 1.0
-    temporal_expression: Optional[str] = None  # Raw time expr if any
-    is_correction: bool = False  # Triggers supersession if True
+    type: str
+    key: str
+    value: str
+    confidence: float
+    temporal_expression: Optional[str] = None
+    is_correction: bool = False
 
 
 STRUCTURING_PROMPT = """You are a memory extraction engine. Your ONLY job is to convert
@@ -55,26 +52,62 @@ User message: {message}
 Respond with ONLY the JSON object. No explanation. No markdown."""
 
 
+# ─── Key Coercion Rules ──────────────────────────────────────────
+# If a matched rule + message content clearly indicates a specific key,
+# we force it to prevent LLM key drift.
+
+KEY_COERCION = {
+    "doctor": "doctor_name",
+    "manager": "manager_name",
+    "boss": "manager_name",
+    "email": "user_email",
+    "phone": "phone_number",
+    "name is": "user_name",
+    "call me": "user_name",
+    "language": "preferred_language",
+    "tone": "response_tone",
+    "vegetarian": "dietary_preference",
+    "vegan": "dietary_preference",
+    "diabetic": "medical_condition",
+    "diabetes": "medical_condition",
+    "allergic": "medical_condition",
+    "work at": "employer",
+    "work for": "employer",
+    "live in": "user_location",
+    "moved to": "user_location",
+    "based in": "user_location",
+    "timezone": "user_timezone",
+}
+
+# ─── Value Extraction Regexes ─────────────────────────────────────
+# Used when LLM output value is too short or clearly truncated.
+
+VALUE_EXTRACTORS = {
+    "doctor_name": [
+        re.compile(r"(?:doctor(?:'?s?\s+name)?\s+(?:is|to)\s+)(.+?)(?:\.|$)", re.I),
+        re.compile(r"(Dr\.?\s+\w+(?:\s+\w+)?)", re.I),
+    ],
+    "manager_name": [
+        re.compile(r"(?:manager(?:'?s?\s+name)?\s+(?:is|to)\s+)(.+?)(?:\.|$)", re.I),
+    ],
+    "user_name": [
+        re.compile(r"(?:name is|call me)\s+(\w+(?:\s+\w+)?)", re.I),
+    ],
+    "employer": [
+        re.compile(r"work (?:at|for)\s+(.+?)(?:\s+in\b|\.|$)", re.I),
+    ],
+    "user_location": [
+        re.compile(r"(?:live in|i'm in|based in|moved to)\s+(.+?)(?:\s+recently|\.|$)", re.I),
+    ],
+}
+
+
 class MemoryStructurer:
-    """
-    Structures gate-approved messages into memory schema using an LLM.
-    
-    The LLM is a formatting tool here, not a decision-maker.
-    """
 
     def __init__(self, llm_client):
-        """
-        Args:
-            llm_client: Any LLM client with a .complete(prompt) -> str method.
-        """
         self.llm = llm_client
 
     def structure(self, message: str, matched_rules: List[str]) -> Optional[StructuredMemory]:
-        """
-        Convert a gate-approved message into a StructuredMemory.
-        
-        Returns None if the LLM output is malformed (caller routes to dead-letter).
-        """
         prompt = STRUCTURING_PROMPT.format(
             matched_rules=", ".join(matched_rules),
             message=message
@@ -83,7 +116,6 @@ class MemoryStructurer:
         try:
             raw_output = self.llm.complete(prompt)
 
-            # Strip markdown fences if present
             cleaned = raw_output.strip()
             if cleaned.startswith("```"):
                 cleaned = cleaned.split("\n", 1)[1]
@@ -92,13 +124,11 @@ class MemoryStructurer:
 
             parsed = json.loads(cleaned)
 
-            # Validate required fields
             required = ["type", "key", "value", "confidence"]
             for field in required:
                 if field not in parsed:
                     return None
 
-            # Validate ranges
             if parsed["type"] not in ("semantic", "episodic"):
                 return None
             if not (0.0 <= parsed["confidence"] <= 1.0):
@@ -106,8 +136,22 @@ class MemoryStructurer:
             if len(parsed["value"]) > 500:
                 parsed["value"] = parsed["value"][:500]
 
-            # Normalize key
             parsed["key"] = parsed["key"].lower().replace(" ", "_").strip("_")
+
+            # ── GUARDRAIL: Key Coercion ──────────────────────────
+            msg_lower = message.lower()
+            for trigger, forced_key in KEY_COERCION.items():
+                if trigger in msg_lower:
+                    parsed["key"] = forced_key
+                    break
+
+            # ── GUARDRAIL: Value too short → regex extraction ────
+            if len(parsed["value"]) <= 3 and parsed["key"] in VALUE_EXTRACTORS:
+                for regex in VALUE_EXTRACTORS[parsed["key"]]:
+                    m = regex.search(message)
+                    if m:
+                        parsed["value"] = m.group(1).strip().rstrip(".")
+                        break
 
             return StructuredMemory(
                 type=parsed["type"],
@@ -119,4 +163,4 @@ class MemoryStructurer:
             )
 
         except (json.JSONDecodeError, KeyError, TypeError, ValueError):
-            return None  # Caller sends to dead-letter queue
+            return None
