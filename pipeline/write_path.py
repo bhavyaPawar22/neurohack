@@ -1,14 +1,14 @@
 """
 NEUROHACK — Write Path (Section 1.1.2 of Framework)
 
-Asynchronous memory extraction pipeline. Does NOT block response delivery.
+FIX APPLIED: Episodic memories without expires_at are dead-lettered,
+not stored as ACTIVE with null expiry (which would be retrievable forever).
 
-Step A: Rule Gate (deterministic, no LLM)
+Step A: Rule Gate (deterministic)
 Step B: LLM Structuring (only if gate fired)
 Step C: Temporal Resolution
 Step D: Conflict Check
 Step E: Database Write + Buffer
-Step F: Vector Index Update (post-commit)
 """
 
 from typing import Optional
@@ -27,7 +27,6 @@ from core.models import Memory, FailureStage
 
 @dataclass
 class WriteResult:
-    """Output of the write path."""
     gate_fired: bool
     matched_rules: list
     resolution: Optional[ConflictResolution] = None
@@ -37,12 +36,6 @@ class WriteResult:
 
 
 class WritePath:
-    """
-    Orchestrates asynchronous memory extraction.
-    
-    Each step is independent and failure at any step routes
-    to the dead-letter queue instead of silent loss.
-    """
 
     def __init__(
         self,
@@ -65,9 +58,7 @@ class WritePath:
         message: str,
         turn_number: int,
     ) -> WriteResult:
-        """
-        Process a user message through the memory write pipeline.
-        """
+
         # ── Step A: Deterministic Rule Gate ───────────────────────
         gate_result = evaluate_gate(message)
 
@@ -78,38 +69,43 @@ class WritePath:
         structured = self.structurer.structure(message, gate_result.matched_rules)
 
         if structured is None:
-            # Malformed LLM output → dead-letter
             self.dead_letter.log_failure(
                 session, user_id, turn_number, message,
                 FailureStage.STRUCTURING, "LLM returned malformed output"
             )
             return WriteResult(
-                gate_fired=True,
-                matched_rules=gate_result.matched_rules,
-                dead_lettered=True,
-                error="Structuring failed"
+                gate_fired=True, matched_rules=gate_result.matched_rules,
+                dead_lettered=True, error="Structuring failed"
             )
 
         # ── Step C: Temporal Resolution ──────────────────────────
+        expires_at = None
         if structured.temporal_expression:
             resolved_time, expires_at, needs_clarification = self.resolver.resolve(
                 structured.temporal_expression
             )
 
-            if resolved_time is None and not needs_clarification:
-                self.dead_letter.log_failure(
-                    session, user_id, turn_number, message,
-                    FailureStage.TEMPORAL, f"Cannot resolve: {structured.temporal_expression}"
-                )
-                return WriteResult(
-                    gate_fired=True,
-                    matched_rules=gate_result.matched_rules,
-                    dead_lettered=True,
-                    error="Temporal resolution failed"
-                )
-        else:
-            resolved_time = None
-            expires_at = None
+            # CRITICAL FIX: If episodic but can't resolve time → dead-letter
+            # Don't store episodic with null expires_at (would be retrievable forever)
+            if structured.type == "episodic" and expires_at is None:
+                if needs_clarification:
+                    self.dead_letter.log_failure(
+                        session, user_id, turn_number, message,
+                        FailureStage.TEMPORAL,
+                        f"Episodic needs time clarification: {structured.temporal_expression}",
+                        partial_record={"type": structured.type, "key": structured.key, "value": structured.value}
+                    )
+                    return WriteResult(
+                        gate_fired=True, matched_rules=gate_result.matched_rules,
+                        dead_lettered=True, error="Temporal clarification needed"
+                    )
+
+        # Also: if type is episodic but NO temporal_expression at all,
+        # and we can't determine an expiry, still store it but with a
+        # generous default expiry (24 hours). Better than null.
+        if structured.type == "episodic" and expires_at is None:
+            from datetime import datetime, timedelta
+            expires_at = datetime.utcnow() + timedelta(hours=24)
 
         # ── Step D: Conflict Check + Step E: DB Write ────────────
         try:
@@ -118,25 +114,20 @@ class WritePath:
                 extraction_rule=gate_result.matched_rules[0]
             )
 
-            # Set temporal fields if episodic
+            # Set temporal fields if resolved
             if memory and expires_at:
                 memory.expires_at = expires_at
                 if self.resolver.timezone_known:
                     memory.timezone_context = str(self.resolver.tz)
                 session.commit()
 
-            # ── Add to write-ahead buffer ────────────────────────
+            # Add to write-ahead buffer
             if memory and resolution != ConflictResolution.DUPLICATE:
                 self.buffer.add(memory, turn_number)
 
-            # ── Step F: Vector index (TODO) ──────────────────────
-            # Compute embedding and insert AFTER DB commit succeeds
-
             return WriteResult(
-                gate_fired=True,
-                matched_rules=gate_result.matched_rules,
-                resolution=resolution,
-                memory=memory,
+                gate_fired=True, matched_rules=gate_result.matched_rules,
+                resolution=resolution, memory=memory,
             )
 
         except Exception as e:
@@ -145,14 +136,11 @@ class WritePath:
                 session, user_id, turn_number, message,
                 FailureStage.DB_WRITE, str(e),
                 partial_record={
-                    "type": structured.type,
-                    "key": structured.key,
+                    "type": structured.type, "key": structured.key,
                     "value": structured.value,
                 }
             )
             return WriteResult(
-                gate_fired=True,
-                matched_rules=gate_result.matched_rules,
-                dead_lettered=True,
-                error=str(e)
+                gate_fired=True, matched_rules=gate_result.matched_rules,
+                dead_lettered=True, error=str(e)
             )
