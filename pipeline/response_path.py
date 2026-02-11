@@ -1,9 +1,7 @@
 """
 NEUROHACK — Response Path (Section 1.1.1 of Framework)
 
-Latency-critical pipeline: receives user message, retrieves relevant memories,
-injects them as behavioral directives, calls LLM, returns response.
-
+FIX: Single session.commit() for all access updates (was N commits).
 Target: <500ms excluding LLM inference time.
 """
 
@@ -34,7 +32,7 @@ class ResponseOutput:
 class ResponsePath:
     """
     Orchestrates the latency-critical response pipeline.
-    
+
     Step 1: Intent Classification (rule-based, no LLM)
     Step 2: Memory Retrieval (4-level precedence)
     Step 3: Prompt Construction (tiered injection)
@@ -66,9 +64,6 @@ class ResponsePath:
         message: str,
         turn_number: int,
     ) -> ResponseOutput:
-        """
-        Process a user message through the full response pipeline.
-        """
         t_start = time.perf_counter()
 
         # ── Run GC if due ────────────────────────────────────────
@@ -90,14 +85,16 @@ class ResponsePath:
             session, user_id, intent, turn_number, pending
         )
 
-        # Update last_accessed_turn for retrieved memories
-        for result in intent_results:
-            if result.memory.memory_id:
-                try:
+        # Update last_accessed_turn — SINGLE commit, not N
+        try:
+            for result in intent_results:
+                if result.memory.memory_id:
                     result.memory.last_accessed_turn = turn_number
-                    session.commit()
-                except Exception:
-                    session.rollback()
+            for mem in always_inject:
+                mem.last_accessed_turn = turn_number
+            session.commit()
+        except Exception:
+            session.rollback()
 
         t_retrieve_end = time.perf_counter()
         retrieval_latency = (t_retrieve_end - t_retrieve_start) * 1000
@@ -106,11 +103,10 @@ class ResponsePath:
         injection = self.injector.build_injection(
             always_inject=always_inject,
             intent_matched=intent_results,
-            vector_fallback=[],  # TODO: Level 4
+            vector_fallback=[],
         )
 
         memory_block = self.injector.format_prompt_block(injection)
-
         full_prompt = self._build_prompt(message, memory_block)
 
         # ── Step 4: LLM Inference ────────────────────────────────
@@ -129,13 +125,9 @@ class ResponsePath:
         )
 
     def _build_prompt(self, user_message: str, memory_block: str) -> str:
-        """Construct the full prompt with memory injection."""
         parts = [self.system_prompt]
-
         if memory_block:
             parts.append(f"\n--- ACTIVE MEMORY ---\n{memory_block}\n--- END MEMORY ---")
-
         parts.append(f"\nUser: {user_message}")
         parts.append("\nAssistant:")
-
         return "\n".join(parts)
