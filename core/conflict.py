@@ -1,9 +1,17 @@
 """
 NEUROHACK — Conflict Handling (Section 6 of Framework)
 
-Supersession: Later turn wins. Atomic transaction.
-Contradiction: Same-key conflicts detected, user asked to clarify.
-Clarification throttling: At most one conflict question per turn.
+CRITICAL FIX: _supersede now marks old memory as SUPERSEDED *before*
+inserting the new ACTIVE memory. The unique partial index
+uq_active_semantic (user_id, type, key WHERE status=active)
+requires at most ONE active memory per key. The old code inserted
+the new active row first → UNIQUE constraint violation → crash.
+
+Correct order:
+  1. existing.status = SUPERSEDED → flush  (clears unique index slot)
+  2. INSERT new_mem (status=ACTIVE) → flush (fills the slot)
+  3. existing.superseded_by = new_mem.memory_id (FK now valid)
+  4. audit + commit
 
 INVARIANT: The system never silently resolves a conflict by guessing.
 """
@@ -44,7 +52,7 @@ class ConflictHandler:
     ) -> Tuple[ConflictResolution, Optional[Memory]]:
         """
         Check for conflicts with existing memories and resolve.
-        
+
         Returns:
             (resolution_type, created_memory_or_none)
         """
@@ -53,7 +61,7 @@ class ConflictHandler:
             session.query(Memory)
             .filter(
                 Memory.user_id == user_id,
-                Memory.type == new_memory.type,
+                Memory.type == MemoryType(new_memory.type),
                 Memory.key == new_memory.key,
                 Memory.status == MemoryStatus.ACTIVE,
             )
@@ -64,7 +72,7 @@ class ConflictHandler:
         if existing is None:
             mem = self._create_memory(user_id, new_memory, source_turn, extraction_rule)
             session.add(mem)
-            session.flush()  # Ensure memory row exists before FK-dependent audit
+            session.flush()
             session.add(self._audit(mem.memory_id, None, MemoryStatus.ACTIVE, source_turn))
             session.commit()
             return ConflictResolution.NO_CONFLICT, mem
@@ -81,29 +89,42 @@ class ConflictHandler:
         if source_turn == existing.source_turn:
             return self._mark_conflict(session, existing, user_id, new_memory, source_turn, extraction_rule)
 
-        # Earlier turn (shouldn't happen in normal flow, but handle gracefully)
-        # The existing (later) memory takes precedence
+        # Earlier turn: existing wins
         return ConflictResolution.DUPLICATE, None
 
     def _supersede(
         self, session, existing, user_id, new_memory, source_turn, extraction_rule
     ) -> Tuple[ConflictResolution, Memory]:
-        """Atomic supersession: old → superseded, new → active."""
-        now = datetime.now(timezone.utc)
+        """
+        Atomic supersession: old → superseded, new → active.
 
-        # Create new memory and flush it FIRST so its PK exists for FK references
+        CRITICAL ORDER (fixes uq_active_semantic unique index):
+          Step 1: Mark existing as SUPERSEDED → flush
+                  (frees the unique index slot for this user/key)
+          Step 2: Insert new memory as ACTIVE → flush
+                  (fills the now-free slot; FK supersedes→existing is valid)
+          Step 3: Set existing.superseded_by → new_mem.memory_id
+                  (FK is valid because new_mem was flushed in step 2)
+          Step 4: Audit both + commit
+        """
+        now = datetime.utcnow()
+
+        # ── Step 1: Deactivate existing FIRST ────────────────────
+        old_status = existing.status
+        existing.status = MemoryStatus.SUPERSEDED
+        existing.updated_at = now
+        session.flush()  # existing is now SUPERSEDED in DB — unique slot freed
+
+        # ── Step 2: Insert new active memory ─────────────────────
         new_mem = self._create_memory(user_id, new_memory, source_turn, extraction_rule)
-        new_mem.supersedes = existing.memory_id
+        new_mem.supersedes = existing.memory_id  # FK valid: existing row exists
         session.add(new_mem)
         session.flush()  # new_mem row now exists in DB
 
-        # NOW safe to set FK reference on existing
-        old_status = existing.status
-        existing.status = MemoryStatus.SUPERSEDED
-        existing.superseded_by = new_mem.memory_id
-        existing.updated_at = now
+        # ── Step 3: Set reverse FK on existing ───────────────────
+        existing.superseded_by = new_mem.memory_id  # FK valid: new_mem flushed
 
-        # Audit both (both memory_ids now exist)
+        # ── Step 4: Audit + commit ───────────────────────────────
         session.add(self._audit(existing.memory_id, old_status, MemoryStatus.SUPERSEDED, source_turn))
         session.add(self._audit(new_mem.memory_id, None, MemoryStatus.ACTIVE, source_turn))
         session.commit()
@@ -114,16 +135,19 @@ class ConflictHandler:
         self, session, existing, user_id, new_memory, source_turn, extraction_rule
     ) -> Tuple[ConflictResolution, Memory]:
         """Mark both as conflicted and queue clarification."""
-        now = datetime.now(timezone.utc)
+        now = datetime.utcnow()
+
+        # Mark existing as conflicted FIRST (frees unique index)
+        old_status = existing.status
+        existing.status = MemoryStatus.CONFLICTED
+        existing.updated_at = now
+        session.flush()
 
         # Create the new memory as conflicted
         new_mem = self._create_memory(user_id, new_memory, source_turn, extraction_rule)
         new_mem.status = MemoryStatus.CONFLICTED
-
-        # Mark existing as conflicted
-        old_status = existing.status
-        existing.status = MemoryStatus.CONFLICTED
-        existing.updated_at = now
+        session.add(new_mem)
+        session.flush()
 
         # Queue clarification
         clarification = ClarificationRequest(
@@ -131,10 +155,8 @@ class ConflictHandler:
             memory_id_a=existing.memory_id,
             memory_id_b=new_mem.memory_id,
         )
-
-        session.add(new_mem)
-        session.flush()  # Ensure new memory row exists before FK-dependent audit + clarification
         session.add(clarification)
+
         session.add(self._audit(existing.memory_id, old_status, MemoryStatus.CONFLICTED, source_turn))
         session.add(self._audit(new_mem.memory_id, None, MemoryStatus.CONFLICTED, source_turn))
         session.commit()
@@ -142,10 +164,7 @@ class ConflictHandler:
         return ConflictResolution.CONFLICTED, new_mem
 
     def get_pending_clarification(self, session: Session, user_id: str) -> Optional[ClarificationRequest]:
-        """
-        Get the most recent unresolved clarification.
-        Returns at most ONE per turn (throttling).
-        """
+        """Get the most recent unresolved clarification (at most ONE per turn)."""
         return (
             session.query(ClarificationRequest)
             .filter(
@@ -172,13 +191,13 @@ class ConflictHandler:
 
         if chosen:
             chosen.status = MemoryStatus.ACTIVE
-            chosen.updated_at = datetime.now(timezone.utc)
+            chosen.updated_at = datetime.utcnow()
             session.add(self._audit(chosen.memory_id, MemoryStatus.CONFLICTED, MemoryStatus.ACTIVE, current_turn))
 
         if other:
             other.status = MemoryStatus.SUPERSEDED
             other.superseded_by = chosen_memory_id
-            other.updated_at = datetime.now(timezone.utc)
+            other.updated_at = datetime.utcnow()
             session.add(self._audit(other.memory_id, MemoryStatus.CONFLICTED, MemoryStatus.SUPERSEDED, current_turn))
 
         clar.resolved_at_turn = current_turn
